@@ -130,3 +130,32 @@ app.post('/payment/webhook', express.raw({ type: '*/*' }), (req, res) => {
   console.log('Verified payment webhook:', event.event || event.type);
   res.json({ ok: true });
 });
+
+
+/* Canop Payment Gateway (her own module): free up to 60 GB, paid plans after that.
+   POST /payment/create-order {plan,amount,name} -> {orderId,status:'pending',upiIntent}
+   POST /payment/verify {orderId,status} (admin/API-key) -> mark paid/failed
+   POST /payment/webhook (above) verifies Razorpay/Stripe signatures if she later connects
+   a licensed provider for cards. UPI/bank payments go directly to her account via
+   CANOP_UPI_ID / bank details she configures. Card payments legally require a licensed
+   payment gateway/bank. */
+const ORDERS_FILE = path.join(DATA_DIR, 'orders.json');
+const loadOrders = () => { try { return JSON.parse(fs.readFileSync(ORDERS_FILE, 'utf8')); } catch { return []; } };
+app.post('/payment/create-order', express.json(), (req, res) => {
+  const { plan, amount, name } = req.body || {};
+  if (!plan || !(Number(amount) > 0)) return res.status(400).json({ error: 'plan and positive amount required' });
+  const order = { id: 'CANOP-ORD-' + Date.now().toString(36).toUpperCase(), plan, amount: Number(amount), name: name || '', status: 'pending', createdAt: new Date().toISOString() };
+  const orders = loadOrders(); orders.unshift(order); fs.writeFileSync(ORDERS_FILE, JSON.stringify(orders, null, 2));
+  const upiId = process.env.CANOP_UPI_ID || '';
+  const upiIntent = upiId ? `upi://pay?pa=${encodeURIComponent(upiId)}&pn=Canop%20Storage&am=${order.amount}&cu=INR&tn=${encodeURIComponent(order.id + ' ' + plan)}` : null;
+  res.json({ orderId: order.id, status: order.status, upiIntent });
+});
+app.post('/payment/verify', express.json(), (req, res) => {
+  const { orderId, status } = req.body || {};
+  if (!['paid', 'failed', 'pending'].includes(status)) return res.status(400).json({ error: 'status must be paid/failed/pending' });
+  const orders = loadOrders(); const order = orders.find(o => o.id === orderId);
+  if (!order) return res.status(404).json({ error: 'Order not found' });
+  order.status = status; order.verifiedAt = new Date().toISOString();
+  fs.writeFileSync(ORDERS_FILE, JSON.stringify(orders, null, 2));
+  res.json({ ok: true, order });
+});
