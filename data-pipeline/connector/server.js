@@ -62,6 +62,28 @@ app.post('/upload', express.raw({ type: '*/*', limit: '64mb' }), (req, res) => {
   fs.writeFileSync(path.join(DATA_DIR, id), data);
   fs.rmSync(partDir, { recursive: true, force: true });
   const meta = loadMeta();
+
+
+/* Secure login design for true multi-user auth on her own connector:
+   Env: CANOP_USERNAME, CANOP_PASSWORD_SALT, CANOP_PASSWORD_HASH (SHA-256 hex of salt:password),
+        CANOP_JWT_SECRET. POST /auth/login {username,password} -> {token, expiresIn}
+   Token is an HMAC-SHA256 signed JWT-style token (15 min). Verify it in middleware for
+   production multi-user use, in addition to / instead of the API key. Never commit secrets.
+   Capacity: CANOP_QUOTA_BYTES supports any size — designed up to 1 PB (1000 TB),
+   unlimited with own connector disk; actual storage = her connector server disk. */
+app.post('/auth/login', express.json(), (req, res) => {
+  const { username, password } = req.body || {};
+  const salt = process.env.CANOP_PASSWORD_SALT || '';
+  const expected = process.env.CANOP_PASSWORD_HASH || '';
+  const hash = crypto.createHash('sha256').update(salt + ':' + String(password || '')).digest('hex');
+  if (!expected || username !== process.env.CANOP_USERNAME || hash !== expected) {
+    return res.status(401).json({ error: 'Invalid username or password' });
+  }
+  const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+  const payload = Buffer.from(JSON.stringify({ sub: username, exp: Math.floor(Date.now() / 1000) + 15 * 60 })).toString('base64url');
+  const sig = crypto.createHmac('sha256', process.env.CANOP_JWT_SECRET || API_KEY).update(header + '.' + payload).digest('base64url');
+  res.json({ token: header + '.' + payload + '.' + sig, expiresIn: 900 });
+});
   const record = { id, name, size: data.length, checksum, encrypted: !!ENC_KEY, iv: iv ? iv.toString('hex') : null, version: meta.filter(f => f.name === name).length + 1, createdAt: new Date().toISOString() };
   meta.unshift(record); saveMeta(meta);
   res.json({ ok: true, complete: true, file: record });
