@@ -1,0 +1,93 @@
+/* Canop Connector — Tanvi Mathkar's OWN storage connector service.
+   Run on her own server/disk:  CANOP_API_KEY=change-me CANOP_DATA_DIR=/mnt/canop-30tb node server.js
+   No GCP/AWS/Azure platform connection. Storage capacity (e.g. 30 TB) comes from her own disk/NAS.
+   Endpoints: GET /health, POST /upload (chunked), GET /download/:id, GET /list, DELETE /delete/:id
+   Auth: header  x-canop-api-key: <key>   (set via environment, never commit the key)
+   Optional encryption at rest: CANOP_ENCRYPTION_KEY = 64 hex chars (32 bytes) for AES-256-GCM.
+*/
+const express = require('express');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const app = express();
+const PORT = process.env.PORT || 8787;
+const DATA_DIR = process.env.CANOP_DATA_DIR || path.join(__dirname, 'canop-data');
+const API_KEY = process.env.CANOP_API_KEY || '';
+const QUOTA_BYTES = Number(process.env.CANOP_QUOTA_BYTES || 30e12); // 30 TB design
+const ENC_KEY = process.env.CANOP_ENCRYPTION_KEY ? Buffer.from(process.env.CANOP_ENCRYPTION_KEY, 'hex') : null;
+fs.mkdirSync(DATA_DIR, { recursive: true });
+const META = path.join(DATA_DIR, 'metadata.json');
+const loadMeta = () => { try { return JSON.parse(fs.readFileSync(META, 'utf8')); } catch { return []; } };
+const saveMeta = m => fs.writeFileSync(META, JSON.stringify(m, null, 2));
+
+app.use((req, res, next) => { // CORS for the Canop website only
+  res.setHeader('Access-Control-Allow-Origin', process.env.CANOP_ORIGIN || 'https://tanvimathkar.github.io');
+  res.setHeader('Access-Control-Allow-Headers', 'content-type,x-canop-api-key,x-canop-filename,x-canop-chunk-index,x-canop-total-chunks,x-canop-upload-id');
+  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,DELETE,OPTIONS');
+  if (req.method === 'OPTIONS') return res.sendStatus(204);
+  next();
+});
+app.use((req, res, next) => {
+  if (req.path === '/health') return next();
+  if (!API_KEY || req.headers['x-canop-api-key'] !== API_KEY) return res.status(401).json({ error: 'Invalid API key' });
+  next();
+});
+const usedBytes = () => loadMeta().reduce((a, f) => a + f.size, 0);
+
+app.get('/health', (req, res) => res.json({
+  ok: true, service: 'Canop Connector', version: '1.0.0',
+  quotaBytes: QUOTA_BYTES, usedBytes: usedBytes(),
+  freeBytes: QUOTA_BYTES - usedBytes(), encryptedAtRest: !!ENC_KEY
+}));
+
+// Chunked / resumable upload: send chunks with headers
+// x-canop-upload-id, x-canop-chunk-index, x-canop-total-chunks, x-canop-filename
+app.post('/upload', express.raw({ type: '*/*', limit: '64mb' }), (req, res) => {
+  const uploadId = String(req.headers['x-canop-upload-id'] || crypto.randomUUID()).replace(/[^a-zA-Z0-9-]/g, '');
+  const index = Number(req.headers['x-canop-chunk-index'] || 0);
+  const total = Number(req.headers['x-canop-total-chunks'] || 1);
+  const name = path.basename(String(req.headers['x-canop-filename'] || 'file.bin'));
+  const partDir = path.join(DATA_DIR, '.parts', uploadId);
+  fs.mkdirSync(partDir, { recursive: true });
+  fs.writeFileSync(path.join(partDir, String(index)), req.body);
+  const received = fs.readdirSync(partDir).length;
+  if (received < total) return res.json({ ok: true, uploadId, received, total, complete: false });
+  let data = Buffer.concat(Array.from({ length: total }, (_, i) => fs.readFileSync(path.join(partDir, String(i)))));
+  if (usedBytes() + data.length > QUOTA_BYTES) return res.status(413).json({ error: '30 TB quota exceeded' });
+  const checksum = crypto.createHash('sha256').update(data).digest('hex');
+  const id = crypto.randomUUID();
+  let iv = null;
+  if (ENC_KEY) { iv = crypto.randomBytes(12); const c = crypto.createCipheriv('aes-256-gcm', ENC_KEY, iv); data = Buffer.concat([c.update(data), c.final(), c.getAuthTag()]); }
+  fs.writeFileSync(path.join(DATA_DIR, id), data);
+  fs.rmSync(partDir, { recursive: true, force: true });
+  const meta = loadMeta();
+  const record = { id, name, size: data.length, checksum, encrypted: !!ENC_KEY, iv: iv ? iv.toString('hex') : null, version: meta.filter(f => f.name === name).length + 1, createdAt: new Date().toISOString() };
+  meta.unshift(record); saveMeta(meta);
+  res.json({ ok: true, complete: true, file: record });
+});
+
+app.get('/list', (req, res) => res.json({ files: loadMeta(), usedBytes: usedBytes(), quotaBytes: QUOTA_BYTES }));
+
+app.get('/download/:id', (req, res) => {
+  const f = loadMeta().find(x => x.id === req.params.id);
+  if (!f) return res.status(404).json({ error: 'Not found' });
+  let data = fs.readFileSync(path.join(DATA_DIR, f.id));
+  if (f.encrypted) {
+    const tag = data.subarray(data.length - 16); const body = data.subarray(0, data.length - 16);
+    const d = crypto.createDecipheriv('aes-256-gcm', ENC_KEY, Buffer.from(f.iv, 'hex')); d.setAuthTag(tag);
+    data = Buffer.concat([d.update(body), d.final()]);
+  }
+  res.setHeader('Content-Disposition', `attachment; filename="${f.name}"`);
+  res.send(data);
+});
+
+app.delete('/delete/:id', (req, res) => {
+  const meta = loadMeta(); const f = meta.find(x => x.id === req.params.id);
+  if (!f) return res.status(404).json({ error: 'Not found' });
+  fs.rmSync(path.join(DATA_DIR, f.id), { force: true });
+  saveMeta(meta.filter(x => x.id !== f.id));
+  res.json({ ok: true, deleted: f.id });
+});
+
+app.listen(PORT, () => console.log(`Canop Connector listening on :${PORT}, data dir ${DATA_DIR}, quota ${QUOTA_BYTES} bytes`));
