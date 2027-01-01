@@ -113,3 +113,20 @@ app.delete('/delete/:id', (req, res) => {
 });
 
 app.listen(PORT, () => console.log(`Canop Connector listening on :${PORT}, data dir ${DATA_DIR}, quota ${QUOTA_BYTES} bytes`));
+
+
+/* Payment webhook design — payments go directly to her own Razorpay/UPI/Stripe account.
+   Free up to 60 GB; paid plans after that. Secret verification only on this server:
+   Env: CANOP_PAYMENT_WEBHOOK_SECRET (Razorpay/Stripe webhook secret, never in browser).
+   POST /payment/webhook  header x-razorpay-signature / stripe-signature
+   Verify HMAC-SHA256 of the raw body, then mark the user's plan/quota as paid. */
+app.post('/payment/webhook', express.raw({ type: '*/*' }), (req, res) => {
+  const secret = process.env.CANOP_PAYMENT_WEBHOOK_SECRET || '';
+  const signature = req.headers['x-razorpay-signature'] || req.headers['stripe-signature'] || '';
+  const expected = crypto.createHmac('sha256', secret).update(req.body).digest('hex');
+  if (!secret || signature !== expected) return res.status(401).json({ error: 'Invalid webhook signature' });
+  const event = JSON.parse(req.body.toString('utf8'));
+  // TODO: record payment, upgrade plan quota (100 GB / 500 GB / 1 TB / 10 TB / 30 TB / 1 PB)
+  console.log('Verified payment webhook:', event.event || event.type);
+  res.json({ ok: true });
+});
